@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { createMcpExpressApp } from '@modelcontextprotocol/sdk/server/express.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
@@ -13,7 +13,7 @@ import { initSchema } from './db.js';
 const apiKey = process.env.INTERVALS_API_KEY;
 const athleteId = process.env.INTERVALS_ATHLETE_ID;
 const databaseUrl = process.env.DATABASE_URL;
-const mcpSecret = process.env.MCP_SECRET; // Optional bearer token for auth
+const mcpSecret = process.env.MCP_SECRET; // Accepted as a bearer token or as an /mcp/<secret> path segment
 const port = parseInt(process.env.PORT || '3000', 10);
 
 if (!apiKey || !athleteId) {
@@ -27,15 +27,36 @@ if (!databaseUrl) {
 
 // ─── Services ─────────────────────────────────────────────────
 
+// Railway's private network terminates at a self-signed cert, so encrypt
+// without verification there; anything else gets full verification unless
+// DATABASE_SSL_NO_VERIFY=1 explicitly opts out.
+function sslConfig(url: string): false | { rejectUnauthorized: boolean } {
+  const host = new URL(url).hostname;
+  if (host === 'localhost' || host === '127.0.0.1') return false;
+  if (host.endsWith('.railway.internal')) return { rejectUnauthorized: false };
+  return { rejectUnauthorized: process.env.DATABASE_SSL_NO_VERIFY !== '1' };
+}
+
 const client = new IntervalsClient(apiKey, athleteId);
 const pool = new pg.Pool({
   connectionString: databaseUrl,
-  ssl: databaseUrl.includes('localhost') ? false : { rejectUnauthorized: false },
+  ssl: sslConfig(databaseUrl),
+  connectionTimeoutMillis: 5000,
 });
 
 // ─── Express App ──────────────────────────────────────────────
 
-const app = createMcpExpressApp({ host: '0.0.0.0' });
+const allowedHosts = [
+  'localhost',
+  '127.0.0.1',
+  '[::1]',
+  'healthcheck.railway.app', // Railway's deploy healthcheck Host header
+  process.env.RAILWAY_PUBLIC_DOMAIN,
+  process.env.RAILWAY_PRIVATE_DOMAIN,
+  ...(process.env.ALLOWED_HOSTS?.split(',').map((h) => h.trim()) ?? []),
+].filter((h): h is string => Boolean(h));
+
+const app = createMcpExpressApp({ host: '0.0.0.0', allowedHosts });
 
 // Session tracking with timestamps for TTL cleanup
 const transports: Record<string, { transport: StreamableHTTPServerTransport; lastActivity: number }> = {};
@@ -54,17 +75,25 @@ function cleanupStaleSessions() {
 // Run cleanup every 5 minutes
 const cleanupInterval = setInterval(cleanupStaleSessions, 5 * 60 * 1000);
 
-// Health check (Railway uses this — no auth required)
+// Health check (Railway uses this — no auth required). Always 200 once the
+// server is up: a DB outage degrades the service but must not fail deploys
+// or restart loops; the db field reports the real state.
 app.get('/health', async (_req, res) => {
   try {
     await pool.query('SELECT 1');
     res.json({ status: 'ok', db: 'connected' });
   } catch {
-    res.status(503).json({ status: 'error', db: 'disconnected' });
+    res.json({ status: 'degraded', db: 'disconnected' });
   }
 });
 
 // ─── Auth Middleware ───────────────────────────────────────────
+
+function safeEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
 
 function authMiddleware(req: Request, res: Response, next: NextFunction) {
   if (!mcpSecret) {
@@ -72,17 +101,23 @@ function authMiddleware(req: Request, res: Response, next: NextFunction) {
     next();
     return;
   }
-  const token = req.headers['authorization']?.replace('Bearer ', '');
-  if (token !== mcpSecret) {
-    res.status(401).json({ error: 'Unauthorized' });
+  const header = req.headers['authorization'];
+  const bearer = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : null;
+  const pathSecret = typeof req.params.secret === 'string' ? req.params.secret : null;
+  if ((bearer && safeEqual(bearer, mcpSecret)) || (pathSecret && safeEqual(pathSecret, mcpSecret))) {
+    next();
     return;
   }
-  next();
+  res.status(401).json({ error: 'Unauthorized' });
 }
 
 // ─── MCP Handlers ─────────────────────────────────────────────
 
-app.post('/mcp', authMiddleware, async (req, res) => {
+// The /mcp/:secret variant exists for clients that can't send custom headers
+// (e.g. claude.ai custom connectors) — the secret rides in the URL instead.
+const MCP_PATHS = ['/mcp', '/mcp/:secret'];
+
+app.post(MCP_PATHS, authMiddleware, async (req, res) => {
   const sessionId = req.headers['mcp-session-id'] as string | undefined;
 
   try {
@@ -122,7 +157,7 @@ app.post('/mcp', authMiddleware, async (req, res) => {
   }
 });
 
-app.get('/mcp', authMiddleware, async (req, res) => {
+app.get(MCP_PATHS, authMiddleware, async (req, res) => {
   const sessionId = req.headers['mcp-session-id'] as string | undefined;
   if (!sessionId || !transports[sessionId]) {
     res.status(400).send('Invalid or missing session ID');
@@ -132,7 +167,7 @@ app.get('/mcp', authMiddleware, async (req, res) => {
   await transports[sessionId].transport.handleRequest(req, res);
 });
 
-app.delete('/mcp', authMiddleware, async (req, res) => {
+app.delete(MCP_PATHS, authMiddleware, async (req, res) => {
   const sessionId = req.headers['mcp-session-id'] as string | undefined;
   if (!sessionId || !transports[sessionId]) {
     res.status(400).send('Invalid or missing session ID');
@@ -143,30 +178,46 @@ app.delete('/mcp', authMiddleware, async (req, res) => {
 
 // ─── Startup ──────────────────────────────────────────────────
 
-async function main() {
-  await initSchema(pool);
-  console.log('Database schema initialized');
+// Listen before the schema is ready: /health must answer during a DB outage,
+// and the intervals.icu tools work without the database entirely.
+let httpServer: ReturnType<typeof app.listen> | undefined;
 
-  app.listen(port, '0.0.0.0', () => {
+async function initSchemaWithRetry(): Promise<void> {
+  for (let delayMs = 5000; ; delayMs = Math.min(delayMs * 2, 60_000)) {
+    try {
+      await initSchema(pool);
+      console.log('Database schema initialized');
+      return;
+    } catch (err) {
+      console.error(
+        `Schema init failed (retrying in ${delayMs / 1000}s):`,
+        err instanceof Error ? err.message : err,
+      );
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+function main() {
+  httpServer = app.listen(port, '0.0.0.0', () => {
     console.log(`Fitness Coach MCP server listening on port ${port}`);
     if (mcpSecret) {
-      console.log('Bearer token authentication enabled');
+      console.log('Authentication enabled (bearer token or URL path secret)');
     } else {
       console.log('WARNING: No MCP_SECRET set — endpoint is unauthenticated');
     }
   });
+  void initSchemaWithRetry();
 }
 
-main().catch((err) => {
-  console.error('Failed to start:', err);
-  process.exit(1);
-});
+main();
 
 // ─── Graceful Shutdown ────────────────────────────────────────
 
 async function shutdown() {
   console.log('Shutting down...');
   clearInterval(cleanupInterval);
+  httpServer?.close();
   for (const sid of Object.keys(transports)) {
     await transports[sid].transport.close().catch(() => {});
     delete transports[sid];

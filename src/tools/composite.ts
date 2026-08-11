@@ -1,14 +1,25 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { IntervalsClient, IntervalsWellness, IntervalsActivity } from '../api-client.js';
 
+// "Today" must be the athlete's day, not UTC — with UTC an evening check-in
+// would query tomorrow's (empty) wellness entry.
+const TIMEZONE = process.env.COACH_TZ || 'America/New_York';
+
+function dateInTz(d: Date): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(d);
+}
+
 function todayStr(): string {
-  return new Date().toISOString().split('T')[0];
+  return dateInTz(new Date());
 }
 
 function daysAgoStr(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() - days);
-  return d.toISOString().split('T')[0];
+  return dateInTz(new Date(Date.now() - days * 86_400_000));
 }
 
 export function registerCompositeTools(server: McpServer, client: IntervalsClient): void {

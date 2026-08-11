@@ -8,9 +8,11 @@ RUN npm run build
 
 FROM node:22-slim
 WORKDIR /app
+ENV NODE_ENV=production
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=builder /app/dist dist/
 ENV PORT=3000
 EXPOSE $PORT
+USER node
 CMD ["node", "dist/index.js"]

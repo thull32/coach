@@ -71,7 +71,25 @@ The philosophy field should record WHY this plan was chosen (coaching reasoning)
         }
 
         values.push(plan_id);
-        await pool.query(`UPDATE training_plans SET ${updates.join(', ')} WHERE id = $${idx}`, values);
+
+        // Only one plan may be active — reactivating this one demotes any other
+        const pgClient = await pool.connect();
+        try {
+          await pgClient.query('BEGIN');
+          if (status === 'active') {
+            await pgClient.query(
+              `UPDATE training_plans SET status = 'completed' WHERE status = 'active' AND id <> $1`,
+              [plan_id],
+            );
+          }
+          await pgClient.query(`UPDATE training_plans SET ${updates.join(', ')} WHERE id = $${idx}`, values);
+          await pgClient.query('COMMIT');
+        } catch (e) {
+          await pgClient.query('ROLLBACK');
+          throw e;
+        } finally {
+          pgClient.release();
+        }
 
         const result = await pool.query('SELECT * FROM training_plans WHERE id = $1', [plan_id]);
         return { content: [{ type: 'text' as const, text: JSON.stringify(result.rows[0], null, 2) }] };

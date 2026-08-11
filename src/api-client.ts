@@ -170,6 +170,7 @@ export class IntervalsClient {
     const url = `${BASE_URL}${endpoint}`;
     const response = await fetch(url, {
       ...options,
+      signal: options.signal ?? AbortSignal.timeout(30_000),
       headers: {
         'Authorization': this.authHeader,
         'Content-Type': 'application/json',
