@@ -18,7 +18,16 @@ steps, comments. Use 7-14 day range for daily check-ins, 42+ days for trend anal
   }, async ({ oldest, newest }) => {
     try {
       const data = await client.getWellness(oldest, newest);
-      return { content: [{ type: 'text' as const, text: JSON.stringify(data, null, 2) }] };
+      // Most wellness fields are null on any given day — dropping them keeps
+      // long ranges (42+ days) inside MCP client output limits.
+      const compact = data.map((day) => {
+        const entry: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(day)) {
+          if (value != null) entry[key] = value;
+        }
+        return entry;
+      });
+      return { content: [{ type: 'text' as const, text: JSON.stringify(compact) }] };
     } catch (error) {
       return {
         content: [{ type: 'text' as const, text: `Error: ${error instanceof Error ? error.message : String(error)}` }],
